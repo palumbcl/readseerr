@@ -64,9 +64,11 @@ export async function refreshMediaStatus(mediaId: string): Promise<void> {
   const statuses = new Set(media.requests.map((r) => r.status));
   const series = await findMediaLibrarySeries(media);
 
+  // Avec Komga, une demande « disponible » ne suffit plus si la série a quitté la bibliothèque :
+  // l'œuvre redevient demandable. Sans Komga, le webhook seul fait foi.
   const status = series
     ? libraryStatus(series, media.volumeCount).status
-    : statuses.has("available")
+    : statuses.has("available") && !isKomgaConfigured()
       ? "available"
       : statuses.has("approved")
         ? "processing"
@@ -173,6 +175,21 @@ export async function reconcileOpenRequests(): Promise<number> {
   return fulfilledCount;
 }
 
+/** Recalcule les œuvres marquées disponibles dont la série n'est plus dans Komga. */
+export async function releaseMissingMedia(): Promise<number> {
+  const medias = await prisma.media.findMany({
+    where: { status: { in: ["available", "partially_available"] } },
+    select: { id: true, title: true, altTitles: true, year: true, komgaSeriesId: true },
+  });
+  let released = 0;
+  for (const media of medias) {
+    if (await findMediaLibrarySeries(media)) continue;
+    await refreshMediaStatus(media.id);
+    released++;
+  }
+  return released;
+}
+
 /**
  * Sans accès à l'API Komga : clôt les demandes dont le titre correspond exactement
  * à l'un des titres reçus par le webhook (ancien comportement).
@@ -225,6 +242,7 @@ async function runSync(): Promise<LibrarySyncState> {
       sync.rerunRequested = false;
       syncState.seriesCount = await refreshLibraryCache();
       syncState.lastFulfilled = await reconcileOpenRequests();
+      await releaseMissingMedia();
       // Import dynamique : follows.ts dépend lui-même de ce module
       const { notifyFollowedLibraryUpdates } = await import("@/lib/follows");
       await notifyFollowedLibraryUpdates();
